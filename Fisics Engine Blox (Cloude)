@@ -1,0 +1,1639 @@
+-- ════════════════════════════════════════════════════════════════════
+--   🔩  VOXEL CHAOS PHYSICS SYSTEM  v3.0
+--       "Structural Collapse & Mechanical Fatigue Edition"
+--
+--   Coloca en: ServerScriptService > Script (type: Script)
+--   Borra el script anterior. Este lo reemplaza completamente.
+--
+--   SISTEMAS IMPLEMENTADOS:
+--   [01] Material Database         → 22 materiales con propiedades físicas reales
+--   [02] Weld Stress Engine        → Fatiga y ruptura de soldaduras por impacto
+--   [03] Mechanical Fatigue        → Daño acumulado en joints por impactos repetidos
+--   [04] Structural Load Engine    → Peso acumulado sobre cada bloque (P-Delta)
+--   [05] Stress Redistribution     → Al colapsar un pilar, la carga va a vecinos
+--   [06] Pre-Collapse VFX          → Temblor progresivo + humo de fatiga
+--   [07] Multi-Material Impacts    → Glass: soplo de viento. DiamondPlate: camión
+--   [08] BFS Integrity Check       → Detección de partes sin soporte estructural
+--   [09] Progressive Cascade       → Colapso en cadena de abajo hacia arriba
+--   [10] Ruins & Debris System     → Escombros que sobreviven como ruinas sólidas
+--   [11] Weld Break FX             → Chispas + polvo al romperse una soldadura
+--   [12] Plastic Hinge Simulation  → Deformación dúctil antes de ruptura en metales
+--   [13] Heartbeat Main Loop       → Bucle principal unificado con todos los sistemas
+-- ════════════════════════════════════════════════════════════════════
+
+local RunService   = game:GetService("RunService")
+local Debris       = game:GetService("Debris")
+local Workspace    = game:GetService("Workspace")
+local TweenService = game:GetService("TweenService")
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [01]  CONFIGURACIÓN MAESTRA                         ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+local CFG = {
+
+    -- ── BFS DE INTEGRIDAD ──────────────────────────────────────────
+    BFS_INTERVAL         = 0.14,   -- segundos entre revisiones BFS
+    TOUCH_THRESHOLD      = 0.50,   -- margen de contacto AABB (studs)
+    GROUND_ATTR          = "suelo",-- Attribute que marca suelo permanente
+
+    -- ── SISTEMA DE WELDS ───────────────────────────────────────────
+    -- La resistencia final de un weld es:
+    --   BASE_WELD_STR * material.weldMult * tamaño_del_joint
+    BASE_WELD_STR        = 180,    -- resistencia base de un weld (unidades de impulso)
+    WELD_SCAN_RADIUS     = 22,     -- radio de búsqueda de welds al impactar (studs)
+    WELD_STRESS_FALLOFF  = 2.0,    -- exponente de atenuación por distancia (cuadrático)
+    WELD_FATIGUE_REGEN   = 0.0,    -- estrés de fatiga que se recupera por segundo (0=nunca)
+    WELD_BREAK_FX_RADIUS = 1.5,    -- radio de chispas al romperse el weld
+
+    -- ── CÁLCULO DE CARGA ESTRUCTURAL ───────────────────────────────
+    LOAD_INTERVAL        = 0.40,   -- frecuencia de revisión de carga (segundos)
+    BASE_CAPACITY        = 55.0,   -- masa base que aguanta un bloque por default
+    LOAD_WARN            = 0.60,   -- ratio de carga para humo amarillo
+    LOAD_CRACK           = 0.78,   -- ratio para crack visual + humo denso
+    LOAD_CRITICAL        = 0.92,   -- ratio para temblor crítico + humo negro
+    LOAD_FAIL            = 1.00,   -- ratio para colapso por sobrepeso
+    LOAD_COL_HEIGHT      = 80,     -- altura de columna de carga a evaluar (studs)
+
+    -- ── REDISTRIBUCIÓN DE ESTRÉS ───────────────────────────────────
+    -- Cuando un pilar falla, su carga se redistribuye a vecinos.
+    -- Esto puede hacer que los vecinos superen su capacidad y fallen también.
+    STRESS_REDIST_RADIUS = 14,     -- radio de redistribución (studs)
+    STRESS_REDIST_FALLOFF= 1.8,    -- atenuación de la carga redistribuida
+
+    -- ── FÍSICA DEL IMPACTO ─────────────────────────────────────────
+    VEL_SLEEP_DEFAULT    = 13,     -- < esto → bloque sobrevive como ruina
+    VEL_CRACK_DEFAULT    = 30,     -- < esto → daño visual sin destrucción
+    VEL_DESTROY_DEFAULT  = 54,     -- ≥ esto → destrucción total
+    VEL_CASCADE          = 20,     -- velocidad mínima para dañar bloques anclados
+    CASCADE_RADIUS_MULT  = 1.85,   -- radio de cascada = bloqueSize * este valor
+    CASCADE_FALLOFF      = 0.48,   -- atenuación de fuerza en cascada
+    CASCADE_CHANCE       = 0.83,   -- probabilidad de ruptura en bloque vecino
+    DAMAGE_PER_CRACK     = 0.27,   -- daño acumulado por impacto de crack
+
+    -- ── PRE-COLLAPSE VFX ───────────────────────────────────────────
+    TREMOR_AMPLITUDE     = 0.06,   -- offset máximo de temblor (studs)
+    TREMOR_FREQ          = 0.035,  -- segundos entre frames de temblor
+    TREMOR_CRITICAL_MULT = 3.2,    -- multiplicador de amplitud en estado crítico
+    SMOKE_BASE_OPACITY   = 0.25,   -- opacidad del humo en estado WARN
+    SMOKE_CRIT_OPACITY   = 0.70,   -- opacidad en estado CRITICAL
+
+    -- ── COLLAPSE ENGINE ────────────────────────────────────────────
+    COLLAPSE_CHAOS_H     = 5.8,    -- impulso horizontal caótico
+    COLLAPSE_CHAOS_V     = -3.5,   -- componente vertical al colapsar
+    STAGGER_MAX          = 0.13,   -- retraso máximo entre bloques del grupo
+
+    -- ── RUINAS / DEBRIS ────────────────────────────────────────────
+    SLEEP_DELAY          = 1.35,   -- tiempo para que escombro se ancle (s)
+    SLEEP_VEL_MIN        = 2.6,    -- velocidad mínima para no anclarse
+    DEBRIS_LIFETIME      = 32,     -- vida de un escombro activo (s)
+    RUIN_LIFETIME        = 100,    -- vida de una ruina anclada (s)
+
+    -- ── EFECTOS VISUALES ───────────────────────────────────────────
+    DESTROY_FADE_T       = 0.28,   -- duración del fade de destrucción
+    DUST_PARTICLES       = 38,     -- partículas de polvo en impacto normal
+    DESTROY_PARTICLES    = 75,     -- partículas en destrucción total
+    SPARK_PARTICLES      = 20,     -- chispas al romperse un weld
+    CRACK_COLOR_LERP     = 0.60,   -- cuánto oscurece el bloque al dañarse
+
+    -- ── PLASTIC HINGE (para metales) ───────────────────────────────
+    -- Los metales se "doblan" antes de fallar (comportamiento dúctil)
+    HINGE_TILT_MAX       = 8,      -- grados máximos de inclinación pre-falla
+    HINGE_TILT_SPEED     = 0.06,   -- segundos entre frames de deformación
+
+    -- ── DEBUG ──────────────────────────────────────────────────────
+    DEBUG                = true,
+}
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [02]  BASE DE DATOS DE MATERIALES                   ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+--[[
+  Propiedades por material:
+  breakVel   → velocidad de impacto mínima para destrucción
+  weldMult   → multiplicador de resistencia de sus soldaduras
+  density    → multiplicador de masa (afecta cálculo de carga)
+  capacity   → multiplicador de capacidad estructural
+  brittleness→ 0=muy dúctil (metal), 1=muy frágil (vidrio)
+  ductile    → true si el material hace "plastic hinge" antes de fallar
+  dustColor  → color del polvo al impactar
+  crackMat   → material que aparece visualmente al dañarse
+  debrisTime → vida adicional como escombro
+  weldColor  → color de las chispas al romper el weld
+]]
+local MATS = {
+    [Enum.Material.Glass] = {
+        breakVel    = 4,      weldMult  = 0.05,
+        density     = 0.55,   capacity  = 0.10,
+        brittleness = 1.00,   ductile   = false,
+        dustColor   = Color3.fromRGB(185, 225, 255),
+        crackMat    = Enum.Material.Glass,
+        debrisTime  = 5,
+        weldColor   = Color3.fromRGB(200, 240, 255),
+    },
+    [Enum.Material.Neon] = {
+        breakVel    = 7,      weldMult  = 0.12,
+        density     = 0.40,   capacity  = 0.18,
+        brittleness = 0.88,   ductile   = false,
+        dustColor   = Color3.fromRGB(255, 190, 80),
+        crackMat    = Enum.Material.Neon,
+        debrisTime  = 6,
+        weldColor   = Color3.fromRGB(255, 200, 100),
+    },
+    [Enum.Material.Ice] = {
+        breakVel    = 10,     weldMult  = 0.10,
+        density     = 0.92,   capacity  = 0.35,
+        brittleness = 0.95,   ductile   = false,
+        dustColor   = Color3.fromRGB(210, 240, 255),
+        crackMat    = Enum.Material.Ice,
+        debrisTime  = 8,
+        weldColor   = Color3.fromRGB(180, 220, 255),
+    },
+    [Enum.Material.Sand] = {
+        breakVel    = 7,      weldMult  = 0.07,
+        density     = 1.10,   capacity  = 0.18,
+        brittleness = 0.82,   ductile   = false,
+        dustColor   = Color3.fromRGB(232, 212, 160),
+        crackMat    = Enum.Material.Sand,
+        debrisTime  = 10,
+        weldColor   = Color3.fromRGB(220, 200, 140),
+    },
+    [Enum.Material.SandCastle] = {
+        breakVel    = 9,      weldMult  = 0.09,
+        density     = 0.88,   capacity  = 0.28,
+        brittleness = 0.86,   ductile   = false,
+        dustColor   = Color3.fromRGB(225, 205, 155),
+        crackMat    = Enum.Material.Sand,
+        debrisTime  = 10,
+        weldColor   = Color3.fromRGB(215, 195, 135),
+    },
+    [Enum.Material.Mud] = {
+        breakVel    = 13,     weldMult  = 0.22,
+        density     = 1.20,   capacity  = 0.45,
+        brittleness = 0.38,   ductile   = false,
+        dustColor   = Color3.fromRGB(100, 80, 58),
+        crackMat    = Enum.Material.Mud,
+        debrisTime  = 14,
+        weldColor   = Color3.fromRGB(110, 88, 65),
+    },
+    [Enum.Material.Grass] = {
+        breakVel    = 16,     weldMult  = 0.28,
+        density     = 0.78,   capacity  = 0.55,
+        brittleness = 0.48,   ductile   = false,
+        dustColor   = Color3.fromRGB(95, 155, 75),
+        crackMat    = Enum.Material.Mud,
+        debrisTime  = 16,
+        weldColor   = Color3.fromRGB(80, 140, 60),
+    },
+    [Enum.Material.Wood] = {
+        breakVel    = 22,     weldMult  = 0.42,
+        density     = 0.70,   capacity  = 0.78,
+        brittleness = 0.52,   ductile   = false,
+        dustColor   = Color3.fromRGB(182, 142, 82),
+        crackMat    = Enum.Material.WoodPlanks,
+        debrisTime  = 20,
+        weldColor   = Color3.fromRGB(170, 130, 75),
+    },
+    [Enum.Material.WoodPlanks] = {
+        breakVel    = 20,     weldMult  = 0.38,
+        density     = 0.75,   capacity  = 0.72,
+        brittleness = 0.56,   ductile   = false,
+        dustColor   = Color3.fromRGB(162, 122, 62),
+        crackMat    = Enum.Material.WoodPlanks,
+        debrisTime  = 20,
+        weldColor   = Color3.fromRGB(155, 118, 70),
+    },
+    [Enum.Material.Plastic] = {
+        breakVel    = 28,     weldMult  = 0.78,
+        density     = 0.92,   capacity  = 1.45,
+        brittleness = 0.46,   ductile   = false,
+        dustColor   = Color3.fromRGB(210, 200, 192),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 20,
+        weldColor   = Color3.fromRGB(200, 190, 180),
+    },
+    [Enum.Material.SmoothPlastic] = {
+        breakVel    = 32,     weldMult  = 0.88,
+        density     = 1.00,   capacity  = 1.75,
+        brittleness = 0.42,   ductile   = false,
+        dustColor   = Color3.fromRGB(202, 195, 188),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 22,
+        weldColor   = Color3.fromRGB(195, 188, 180),
+    },
+    [Enum.Material.Brick] = {
+        breakVel    = 38,     weldMult  = 0.68,
+        density     = 1.80,   capacity  = 2.40,
+        brittleness = 0.65,   ductile   = false,
+        dustColor   = Color3.fromRGB(182, 118, 78),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 24,
+        weldColor   = Color3.fromRGB(175, 110, 70),
+    },
+    [Enum.Material.Concrete] = {
+        breakVel    = 46,     weldMult  = 0.82,
+        density     = 2.00,   capacity  = 3.40,
+        brittleness = 0.68,   ductile   = false,
+        dustColor   = Color3.fromRGB(162, 155, 145),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 28,
+        weldColor   = Color3.fromRGB(150, 145, 138),
+    },
+    [Enum.Material.Cobblestone] = {
+        breakVel    = 48,     weldMult  = 0.95,
+        density     = 2.18,   capacity  = 2.90,
+        brittleness = 0.60,   ductile   = false,
+        dustColor   = Color3.fromRGB(132, 125, 115),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 26,
+        weldColor   = Color3.fromRGB(125, 118, 108),
+    },
+    [Enum.Material.Rock] = {
+        breakVel    = 58,     weldMult  = 1.18,
+        density     = 2.48,   capacity  = 3.85,
+        brittleness = 0.50,   ductile   = false,
+        dustColor   = Color3.fromRGB(142, 130, 120),
+        crackMat    = Enum.Material.Rock,
+        debrisTime  = 32,
+        weldColor   = Color3.fromRGB(135, 125, 115),
+    },
+    [Enum.Material.Marble] = {
+        breakVel    = 54,     weldMult  = 1.08,
+        density     = 2.32,   capacity  = 3.65,
+        brittleness = 0.72,   ductile   = false,
+        dustColor   = Color3.fromRGB(240, 235, 228),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 30,
+        weldColor   = Color3.fromRGB(230, 225, 218),
+    },
+    [Enum.Material.Slate] = {
+        breakVel    = 42,     weldMult  = 0.75,
+        density     = 1.95,   capacity  = 2.80,
+        brittleness = 0.70,   ductile   = false,
+        dustColor   = Color3.fromRGB(105, 100, 95),
+        crackMat    = Enum.Material.Slate,
+        debrisTime  = 26,
+        weldColor   = Color3.fromRGB(98, 92, 88),
+    },
+    [Enum.Material.Foil] = {
+        breakVel    = 14,     weldMult  = 0.18,
+        density     = 0.30,   capacity  = 0.48,
+        brittleness = 0.28,   ductile   = true,
+        dustColor   = Color3.fromRGB(198, 210, 222),
+        crackMat    = Enum.Material.Foil,
+        debrisTime  = 14,
+        weldColor   = Color3.fromRGB(220, 235, 255),
+    },
+    [Enum.Material.Metal] = {
+        breakVel    = 72,     weldMult  = 3.40,
+        density     = 3.50,   capacity  = 7.80,
+        brittleness = 0.14,   ductile   = true,
+        dustColor   = Color3.fromRGB(158, 160, 178),
+        crackMat    = Enum.Material.Metal,
+        debrisTime  = 38,
+        weldColor   = Color3.fromRGB(255, 220, 80),  -- chispas amarillas
+    },
+    [Enum.Material.DiamondPlate] = {
+        breakVel    = 95,     weldMult  = 4.20,
+        density     = 4.00,   capacity  = 10.50,
+        brittleness = 0.08,   ductile   = true,
+        dustColor   = Color3.fromRGB(178, 190, 212),
+        crackMat    = Enum.Material.DiamondPlate,
+        debrisTime  = 45,
+        weldColor   = Color3.fromRGB(255, 240, 100),  -- chispas brillantes
+    },
+    [Enum.Material.Pebble] = {
+        breakVel    = 35,     weldMult  = 0.55,
+        density     = 1.65,   capacity  = 2.10,
+        brittleness = 0.60,   ductile   = false,
+        dustColor   = Color3.fromRGB(148, 140, 128),
+        crackMat    = Enum.Material.Pebble,
+        debrisTime  = 22,
+        weldColor   = Color3.fromRGB(140, 132, 120),
+    },
+    Default = {
+        breakVel    = 38,     weldMult  = 1.00,
+        density     = 1.00,   capacity  = 2.00,
+        brittleness = 0.50,   ductile   = false,
+        dustColor   = Color3.fromRGB(190, 180, 170),
+        crackMat    = Enum.Material.Concrete,
+        debrisTime  = 22,
+        weldColor   = Color3.fromRGB(200, 200, 180),
+    },
+}
+
+local function getMat(part)
+    return MATS[part.Material] or MATS.Default
+end
+
+-- Umbrales de velocidad ajustados por material
+local function getThresholds(part)
+    local m = getMat(part)
+    -- Los materiales frágiles tienen umbrales más bajos (se rompen antes)
+    -- Los dúctiles tienen umbrales más altos (aguantan más)
+    local factor = 1.0 - (m.brittleness * 0.45)
+    return {
+        sleep   = CFG.VEL_SLEEP_DEFAULT   * factor,
+        crack   = CFG.VEL_CRACK_DEFAULT   * factor,
+        destroy = m.breakVel,
+    }
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [03]  ESTADO GLOBAL                                  ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+local fallingParts    = {}  -- [part] = true | "sleeping" | "destroyed"
+local ruinParts       = {}  -- [part] = true
+local damageParts     = {}  -- [part] = 0..1  (daño acumulado)
+local origColors      = {}  -- [part] = Color3
+local origMaterials   = {}  -- [part] = Enum.Material
+local origCFrames     = {}  -- [part] = CFrame (para temblor)
+local impactDebounce  = {}  -- [part] = tick()
+local loadData        = {}  -- [part] = { load, capacity, ratio, state }
+-- state = "ok" | "warn" | "crack" | "critical" | "fail"
+
+-- Weld System
+local weldData        = {}  -- [weld] = { stress, fatigue, maxStress }
+local weldConnections = {}  -- [weld] = RBXScriptConnection (para cleanup)
+
+-- Pre-Collapse VFX
+local smokeEmitters   = {}  -- [part] = Instance (Smoke)
+local trembleTasks    = {}  -- [part] = true (tarea activa)
+local hingeTasks      = {}  -- [part] = true (plastic hinge activo)
+
+-- Stress redistribution tracking
+local partStressExtra = {}  -- [part] = número (carga extra redistribuida)
+
+-- Main loop timing
+local lastBFSTime     = 0
+local lastLoadTime    = 0
+local pendingCheck    = false
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [04]  UTILIDADES BASE                                ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+local function log(msg)
+    if CFG.DEBUG then print("[VoxelChaos] " .. tostring(msg)) end
+end
+
+local function isGround(part)
+    if not part or not part.Parent then return false end
+    if part:GetAttribute(CFG.GROUND_ATTR) == true then return true end
+    if part.Name == "Baseplate" or part.Name == "SpawnLocation" then return true end
+    return false
+end
+
+local function isManaged(obj)
+    if not obj or not obj.Parent then return false end
+    if not obj:IsA("BasePart") then return false end
+    if obj == Workspace.Terrain then return false end
+    if obj.Name == "Baseplate" or obj.Name == "SpawnLocation" then return false end
+    return true
+end
+
+local function isFallable(part)
+    if not isManaged(part) then return false end
+    if fallingParts[part] then return false end
+    if ruinParts[part] then return false end
+    return true
+end
+
+-- Contacto AABB (voxel-style, sin rotación)
+local function areTouching(a, b)
+    if not a.Parent or not b.Parent then return false end
+    local dx = math.abs(a.Position.X - b.Position.X) - (a.Size.X*0.5 + b.Size.X*0.5)
+    local dy = math.abs(a.Position.Y - b.Position.Y) - (a.Size.Y*0.5 + b.Size.Y*0.5)
+    local dz = math.abs(a.Position.Z - b.Position.Z) - (a.Size.Z*0.5 + b.Size.Z*0.5)
+    return dx <= CFG.TOUCH_THRESHOLD
+       and dy <= CFG.TOUCH_THRESHOLD
+       and dz <= CFG.TOUCH_THRESHOLD
+end
+
+-- Vecinos por Weld/WeldConstraint/ManualWeld
+local function getWeldedNeighbors(part, partSet)
+    local result = {}
+    for _, c in ipairs(part:GetChildren()) do
+        local other
+        if c:IsA("WeldConstraint") then
+            other = (c.Part0 == part) and c.Part1 or c.Part0
+        elseif c:IsA("Weld") or c:IsA("ManualWeld") then
+            other = (c.Part0 == part) and c.Part1 or c.Part0
+        end
+        if other and partSet and partSet[other] then
+            result[#result+1] = other
+        elseif other and not partSet then
+            result[#result+1] = other
+        end
+    end
+    return result
+end
+
+local function collectAll()
+    local parts   = {}
+    local partSet = {}
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if isManaged(obj) then
+            parts[#parts+1] = obj
+            partSet[obj]    = true
+        end
+    end
+    return parts, partSet
+end
+
+-- Limpia referencias de una parte destruida
+local function cleanupPart(part)
+    fallingParts[part]   = nil
+    ruinParts[part]      = nil
+    damageParts[part]    = nil
+    origColors[part]     = nil
+    origMaterials[part]  = nil
+    origCFrames[part]    = nil
+    impactDebounce[part] = nil
+    loadData[part]       = nil
+    smokeEmitters[part]  = nil
+    trembleTasks[part]   = nil
+    hingeTasks[part]     = nil
+    partStressExtra[part]= nil
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [05]  SISTEMA DE EFECTOS VISUALES (VFX)             ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+-- Nube de polvo + escombros en un punto del mundo
+local function spawnDustFX(pos, radius, color, count)
+    local host          = Instance.new("Part")
+    host.Name           = "__DustFX"
+    host.Size           = Vector3.one * 0.1
+    host.Position       = pos
+    host.Anchored       = true
+    host.CanCollide     = false
+    host.Transparency   = 1
+    host.Parent         = Workspace
+
+    local function makeEmitter(sz0, sz1, spd0, spd1, life0, life1, cnt, spread, colors)
+        local e           = Instance.new("ParticleEmitter")
+        e.Color           = colors or ColorSequence.new({
+            ColorSequenceKeypoint.new(0,   color),
+            ColorSequenceKeypoint.new(0.5, Color3.fromRGB(210, 202, 190)),
+            ColorSequenceKeypoint.new(1,   Color3.fromRGB(245, 242, 238)),
+        })
+        e.Size            = NumberSequence.new({
+            NumberSequenceKeypoint.new(0,   sz0),
+            NumberSequenceKeypoint.new(0.3, sz1 * 1.4),
+            NumberSequenceKeypoint.new(1,   sz1 * 2.8),
+        })
+        e.Transparency    = NumberSequence.new({
+            NumberSequenceKeypoint.new(0,   0.08),
+            NumberSequenceKeypoint.new(0.35, 0.40),
+            NumberSequenceKeypoint.new(1,   1.0),
+        })
+        e.Speed           = NumberRange.new(spd0, spd1)
+        e.SpreadAngle     = Vector2.new(spread, spread)
+        e.Lifetime        = NumberRange.new(life0, life1)
+        e.RotSpeed        = NumberRange.new(-130, 130)
+        e.Rotation        = NumberRange.new(0, 360)
+        e.LightEmission   = 0.04
+        e.Rate            = 0
+        e.Parent          = host
+        e:Emit(cnt)
+        return e
+    end
+
+    -- Polvo difuso principal
+    makeEmitter(
+        radius * 0.35, radius * 1.1,
+        radius * 1.8,  radius * 6.0,
+        1.2, 3.2,
+        count, 72, nil
+    )
+    -- Fragmentos pequeños y rápidos
+    local fragColors = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, color),
+        ColorSequenceKeypoint.new(1, color),
+    })
+    local frag           = Instance.new("ParticleEmitter")
+    frag.Color           = fragColors
+    frag.Size            = NumberSequence.new({
+        NumberSequenceKeypoint.new(0,   radius * 0.10),
+        NumberSequenceKeypoint.new(0.5, radius * 0.06),
+        NumberSequenceKeypoint.new(1,   0),
+    })
+    frag.Transparency    = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0),
+        NumberSequenceKeypoint.new(1, 1),
+    })
+    frag.Speed           = NumberRange.new(radius * 5, radius * 14)
+    frag.SpreadAngle     = Vector2.new(85, 85)
+    frag.Lifetime        = NumberRange.new(0.25, 0.9)
+    frag.RotSpeed        = NumberRange.new(-250, 250)
+    frag.Rate            = 0
+    frag.Parent          = host
+    frag:Emit(math.ceil(count * 0.55))
+
+    Debris:AddItem(host, 4.5)
+end
+
+-- Chispas al romperse un weld
+local function spawnWeldBreakFX(pos, color)
+    local host          = Instance.new("Part")
+    host.Name           = "__WeldFX"
+    host.Size           = Vector3.one * 0.1
+    host.Position       = pos
+    host.Anchored       = true
+    host.CanCollide     = false
+    host.Transparency   = 1
+    host.Parent         = Workspace
+
+    -- Chispas brillantes
+    local sparks           = Instance.new("ParticleEmitter")
+    sparks.Color           = ColorSequence.new({
+        ColorSequenceKeypoint.new(0,   color or Color3.fromRGB(255, 220, 80)),
+        ColorSequenceKeypoint.new(0.4, Color3.fromRGB(255, 160, 20)),
+        ColorSequenceKeypoint.new(1,   Color3.fromRGB(100, 100, 100)),
+    })
+    sparks.Size            = NumberSequence.new({
+        NumberSequenceKeypoint.new(0,   0.18),
+        NumberSequenceKeypoint.new(0.5, 0.10),
+        NumberSequenceKeypoint.new(1,   0),
+    })
+    sparks.Transparency    = NumberSequence.new({
+        NumberSequenceKeypoint.new(0,   0),
+        NumberSequenceKeypoint.new(0.7, 0),
+        NumberSequenceKeypoint.new(1,   1),
+    })
+    sparks.Speed           = NumberRange.new(8, 28)
+    sparks.SpreadAngle     = Vector2.new(90, 90)
+    sparks.Lifetime        = NumberRange.new(0.15, 0.55)
+    sparks.LightEmission   = 0.85
+    sparks.LightInfluence  = 0.1
+    sparks.Rate            = 0
+    sparks.Parent          = host
+    sparks:Emit(CFG.SPARK_PARTICLES)
+
+    Debris:AddItem(host, 2)
+end
+
+-- Fade out elegante al destruirse una parte
+local function fadeAndDestroy(part)
+    if not part or not part.Parent then return end
+    fallingParts[part]   = "destroyed"
+    part.CanCollide      = false
+    part.CastShadow      = false
+
+    local tween = TweenService:Create(
+        part,
+        TweenInfo.new(CFG.DESTROY_FADE_T, Enum.EasingStyle.Quint, Enum.EasingDirection.In),
+        { Transparency = 1, Size = part.Size * 0.22 }
+    )
+    tween:Play()
+    tween.Completed:Connect(function()
+        if part.Parent then part:Destroy() end
+    end)
+end
+
+-- Aplicar daño visual acumulado a una parte
+local function applyDamageVisual(part, dmg)
+    -- dmg: 0.0 (sano) → 1.0 (a punto de destruirse)
+    if not origColors[part] then
+        origColors[part]    = part.Color
+        origMaterials[part] = part.Material
+    end
+    local crackTarget = Color3.fromRGB(38, 32, 28)
+    part.Color        = origColors[part]:Lerp(crackTarget, dmg * CFG.CRACK_COLOR_LERP)
+    part.Transparency = math.min(dmg * 0.30, 0.30)
+
+    local m = getMat(part)
+    if dmg > 0.35 then
+        part.Material = m.crackMat
+    end
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [06]  SISTEMA DE WELDS (FATIGA Y RUPTURA)           ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+-- Calcula la resistencia máxima de un weld basada en los materiales que conecta
+local function calcWeldMaxStress(weld)
+    local p0  = weld.Part0
+    local p1  = weld.Part1
+    if not p0 or not p1 then return CFG.BASE_WELD_STR end
+
+    -- La resistencia del joint es el promedio de ambos materiales
+    local m0  = getMat(p0)
+    local m1  = getMat(p1)
+    local avg = (m0.weldMult + m1.weldMult) * 0.5
+
+    -- Escalar por tamaño de la superficie de contacto (bloques grandes aguantan más)
+    local contactArea = math.min(p0.Size.Magnitude, p1.Size.Magnitude) * 0.5
+
+    return CFG.BASE_WELD_STR * avg * (1 + contactArea * 0.08)
+end
+
+-- Inicializa los datos de estrés de un weld
+local function initWeld(weld)
+    if weldData[weld] then return end
+    if not weld.Part0 or not weld.Part1 then return end
+
+    weldData[weld] = {
+        stress    = 0,    -- estrés instantáneo del impacto
+        fatigue   = 0,    -- daño acumulado por impactos repetidos
+        maxStress = calcWeldMaxStress(weld),
+    }
+
+    -- Limpiar al destruirse el weld
+    local conn = weld.AncestryChanged:Connect(function(_, parent)
+        if parent == nil then
+            weldData[weld] = nil
+            if weldConnections[weld] then
+                weldConnections[weld]:Disconnect()
+                weldConnections[weld] = nil
+            end
+        end
+    end)
+    weldConnections[weld] = conn
+end
+
+-- Destruye un weld con efectos
+local function breakWeld(weld)
+    if not weld or not weld.Parent then return end
+
+    local p0  = weld.Part0
+    local p1  = weld.Part1
+    local pos = Vector3.zero
+    if p0 and p1 then
+        pos = (p0.Position + p1.Position) * 0.5
+    elseif p0 then
+        pos = p0.Position
+    elseif p1 then
+        pos = p1.Position
+    end
+
+    -- Color de chispas basado en material
+    local sparkColor = Color3.fromRGB(255, 220, 80)
+    if p0 then
+        sparkColor = getMat(p0).weldColor
+    end
+
+    spawnWeldBreakFX(pos, sparkColor)
+
+    weldData[weld] = nil
+    if weldConnections[weld] then
+        weldConnections[weld]:Disconnect()
+        weldConnections[weld] = nil
+    end
+    weld:Destroy()
+
+    -- Triggear BFS porque puede haber partes que quedaron sin soporte
+    pendingCheck = true
+end
+
+-- Aplica estrés de impacto a todos los welds dentro de un radio
+-- origin: Vector3 del punto de impacto
+-- force:  magnitud de la fuerza del impacto
+local function stressWeldsAt(origin, force)
+    for weld, data in pairs(weldData) do
+        if not weld.Parent then
+            weldData[weld] = nil -- cleanup silencioso
+        else
+            -- Posición del weld = midpoint entre sus partes
+            local p0  = weld.Part0
+            local p1  = weld.Part1
+            if p0 and p1 then
+                local weldPos = (p0.Position + p1.Position) * 0.5
+                local dist    = (weldPos - origin).Magnitude
+
+                if dist <= CFG.WELD_SCAN_RADIUS then
+                    -- Atenuación inversa al cuadrado
+                    local attenuation = 1.0 / ((dist + 0.5) ^ CFG.WELD_STRESS_FALLOFF)
+                    local impactStress = force * attenuation
+
+                    data.stress  = data.stress  + impactStress
+                    data.fatigue = data.fatigue + impactStress * 0.35  -- fatiga acumulada
+
+                    -- Verificar si el weld se rompe
+                    -- Puede romperse por: (a) estrés instantáneo o (b) fatiga acumulada
+                    local totalDemand = data.stress + data.fatigue * 0.5
+                    if totalDemand >= data.maxStress then
+                        breakWeld(weld)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- Escanea todos los descendants y registra todos los welds existentes
+local function scanAndInitAllWelds()
+    local count = 0
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("WeldConstraint") or obj:IsA("Weld") or obj:IsA("ManualWeld") then
+            initWeld(obj)
+            count += 1
+        end
+    end
+    log(string.format("⚙ Welds registrados: %d", count))
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [07]  MOTOR DE CARGA ESTRUCTURAL                    ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+--[[
+  Calcula cuánta carga estructural soporta una parte específica.
+  Método: BFS hacia arriba desde la parte objetivo.
+  La "carga" es la suma de masa de todos los bloques que dependen
+  de esta parte para estar en pie.
+
+  Este es el modelo de P-Delta simplificado: la carga vertical
+  acumulada sobre un pilar. Si supera su capacidad, el pilar cede.
+]]
+local function calculateLoad(targetPart, allParts)
+    -- Encontrar bloques directamente sobre o en contacto
+    -- Empezamos el BFS desde los bloques que tocan a targetPart desde arriba
+    local seeds   = {}
+    local visited = { [targetPart] = true }
+
+    for _, p in ipairs(allParts) do
+        if p ~= targetPart and not visited[p] then
+            -- Solo bloques que tocan a targetPart Y están más arriba
+            if areTouching(targetPart, p) and
+               p.Position.Y >= targetPart.Position.Y - 1.0 then
+                if not isGround(p) and not ruinParts[p] and not fallingParts[p] then
+                    seeds[#seeds+1]  = p
+                    visited[p]       = true
+                end
+            end
+        end
+    end
+
+    -- BFS hacia arriba para encontrar toda la "columna" dependiente
+    local queue      = {}
+    for _, s in ipairs(seeds) do queue[#queue+1] = s end
+    local head       = 1
+    local totalLoad  = 0
+
+    while head <= #queue do
+        local cur = queue[head]; head += 1
+        -- No suma la masa de partes que ya tienen otro soporte de suelo independiente
+        totalLoad += cur.AssemblyMass * (getMat(cur).density)
+
+        for _, p in ipairs(allParts) do
+            if not visited[p] and p ~= targetPart then
+                if areTouching(cur, p) and p.Position.Y >= cur.Position.Y - 0.5 then
+                    if not isGround(p) and not ruinParts[p] and not fallingParts[p] then
+                        visited[p]      = true
+                        queue[#queue+1] = p
+                    end
+                end
+            end
+        end
+    end
+
+    -- Agregar carga extra por redistribución de estrés de pilares vecinos fallidos
+    totalLoad += (partStressExtra[targetPart] or 0)
+
+    return totalLoad
+end
+
+-- Capacidad estructural de una parte (cuánta carga puede soportar)
+local function getCapacity(part)
+    local m = getMat(part)
+    return CFG.BASE_CAPACITY * m.capacity * part.AssemblyMass * 0.25
+end
+
+-- Redistribuye la carga de una parte fallida a sus vecinos estructurales
+local function redistributeLoad(failedPart, failedLoad, allParts)
+    local neighbors = {}
+    for _, p in ipairs(allParts) do
+        if p ~= failedPart and not fallingParts[p] and not ruinParts[p] then
+            local dist = (p.Position - failedPart.Position).Magnitude
+            if dist <= CFG.STRESS_REDIST_RADIUS and isManaged(p) then
+                neighbors[#neighbors+1] = { part = p, dist = dist }
+            end
+        end
+    end
+
+    if #neighbors == 0 then return end
+
+    -- Distribución: vecinos más cercanos reciben más carga
+    local totalWeight = 0
+    for _, n in ipairs(neighbors) do
+        totalWeight += 1.0 / ((n.dist + 0.1) ^ CFG.STRESS_REDIST_FALLOFF)
+    end
+
+    for _, n in ipairs(neighbors) do
+        local w    = 1.0 / ((n.dist + 0.1) ^ CFG.STRESS_REDIST_FALLOFF)
+        local share = (w / totalWeight) * failedLoad
+        partStressExtra[n.part] = (partStressExtra[n.part] or 0) + share
+    end
+
+    log(string.format("📊 Carga de %.1f redistribuida a %d vecinos", failedLoad, #neighbors))
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [08]  PRE-COLLAPSE VFX (TEMBLOR + HUMO)             ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+-- Inicia humo de estrés en una parte (color según severidad)
+local function startStressSmoke(part, state)
+    if smokeEmitters[part] then
+        -- Actualizar color/opacidad si ya existe
+        local smoke = smokeEmitters[part]
+        if state == "warn" then
+            smoke.Color     = Color3.fromRGB(200, 190, 140)
+            smoke.Opacity   = CFG.SMOKE_BASE_OPACITY
+            smoke.RiseVelocity = 2
+        elseif state == "crack" then
+            smoke.Color     = Color3.fromRGB(140, 130, 120)
+            smoke.Opacity   = (CFG.SMOKE_BASE_OPACITY + CFG.SMOKE_CRIT_OPACITY) * 0.5
+            smoke.RiseVelocity = 4
+        elseif state == "critical" then
+            smoke.Color     = Color3.fromRGB(60, 55, 50)
+            smoke.Opacity   = CFG.SMOKE_CRIT_OPACITY
+            smoke.RiseVelocity = 7
+        end
+        return
+    end
+
+    local smoke           = Instance.new("Smoke")
+    smoke.Color           = Color3.fromRGB(200, 190, 140)
+    smoke.Opacity         = CFG.SMOKE_BASE_OPACITY
+    smoke.RiseVelocity    = 2
+    smoke.Size            = part.Size.Magnitude * 0.12
+    smoke.Parent          = part
+    smokeEmitters[part]   = smoke
+end
+
+local function stopStressSmoke(part)
+    if smokeEmitters[part] then
+        smokeEmitters[part]:Destroy()
+        smokeEmitters[part] = nil
+    end
+end
+
+-- Temblor progresivo (se intensifica con la carga)
+local function startTrembling(part, intensity)
+    if trembleTasks[part] then return end
+    if not origCFrames[part] then
+        origCFrames[part] = part.CFrame
+    end
+
+    trembleTasks[part] = true
+
+    task.spawn(function()
+        while trembleTasks[part] and part.Parent and part.Anchored do
+            local amp = CFG.TREMOR_AMPLITUDE * intensity
+            local offset = CFrame.new(
+                (math.random() - 0.5) * 2 * amp,
+                (math.random() - 0.5) * 0.4 * amp,
+                (math.random() - 0.5) * 2 * amp
+            )
+            if part.Anchored and part.Parent then
+                part.CFrame = (origCFrames[part] or part.CFrame) * offset
+            end
+            task.wait(CFG.TREMOR_FREQ)
+        end
+        -- Restaurar CFrame original al detenerse el temblor
+        if part.Parent and part.Anchored and origCFrames[part] then
+            part.CFrame = origCFrames[part]
+        end
+        trembleTasks[part] = nil
+    end)
+end
+
+local function stopTrembling(part)
+    trembleTasks[part] = nil
+    if part.Parent and part.Anchored and origCFrames[part] then
+        part.CFrame = origCFrames[part]
+    end
+end
+
+-- Plastic Hinge: deformación dúctil antes de colapsar (solo metales)
+-- El bloque se inclina progresivamente antes de ceder
+local function startPlasticHinge(part)
+    if hingeTasks[part] then return end
+    if not origCFrames[part] then
+        origCFrames[part] = part.CFrame
+    end
+
+    hingeTasks[part] = true
+    local angle = 0
+
+    task.spawn(function()
+        while hingeTasks[part] and part.Parent and part.Anchored do
+            angle = math.min(angle + 0.8, CFG.HINGE_TILT_MAX)
+            local tiltRad = math.rad(angle)
+            local tiltAxis = Vector3.new(
+                math.random() * 0.6 - 0.3,
+                0,
+                math.random() * 0.6 - 0.3
+            ).Unit
+
+            if tiltAxis.Magnitude > 0.1 and part.Parent and part.Anchored then
+                part.CFrame = (origCFrames[part] or part.CFrame)
+                    * CFrame.fromAxisAngle(tiltAxis, tiltRad)
+            end
+            task.wait(CFG.HINGE_TILT_SPEED)
+        end
+        hingeTasks[part] = nil
+    end)
+end
+
+local function stopPlasticHinge(part)
+    hingeTasks[part] = nil
+end
+
+-- Actualiza los VFX de pre-colapso según el estado de carga
+local function updatePreCollapseFX(part, state)
+    if state == "ok" then
+        stopStressSmoke(part)
+        stopTrembling(part)
+        stopPlasticHinge(part)
+    elseif state == "warn" then
+        startStressSmoke(part, "warn")
+        stopTrembling(part)
+    elseif state == "crack" then
+        startStressSmoke(part, "crack")
+        stopTrembling(part)
+        -- Deformación visual
+        applyDamageVisual(part, 0.25)
+    elseif state == "critical" then
+        startStressSmoke(part, "critical")
+        local m = getMat(part)
+        if m.ductile then
+            startPlasticHinge(part)
+        else
+            startTrembling(part, CFG.TREMOR_CRITICAL_MULT)
+        end
+        applyDamageVisual(part, 0.60)
+    end
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [09]  ACTUALIZACIÓN DE CARGAS (LOOP)                ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+-- Revisa la carga estructural de todos los bloques anclados (no suelo)
+-- y actualiza su estado. Si supera FAIL, inicia colapso por peso.
+local function updateStructuralLoads(allParts)
+    local toCollapse = {}
+
+    for _, part in ipairs(allParts) do
+        -- Solo revisar partes ancladas que no son suelo y no están cayendo
+        if part.Anchored and not isGround(part) and isFallable(part) then
+            local load     = calculateLoad(part, allParts)
+            local cap      = getCapacity(part)
+            local ratio    = load / cap
+
+            local prevData = loadData[part]
+            local prevState = prevData and prevData.state or "ok"
+
+            -- Determinar nuevo estado
+            local newState
+            if     ratio >= CFG.LOAD_FAIL     then newState = "fail"
+            elseif ratio >= CFG.LOAD_CRITICAL then newState = "critical"
+            elseif ratio >= CFG.LOAD_CRACK    then newState = "crack"
+            elseif ratio >= CFG.LOAD_WARN     then newState = "warn"
+            else                                   newState = "ok"
+            end
+
+            loadData[part] = { load = load, capacity = cap, ratio = ratio, state = newState }
+
+            -- Actualizar VFX si cambió el estado
+            if newState ~= prevState then
+                updatePreCollapseFX(part, newState)
+
+                if newState == "fail" then
+                    toCollapse[#toCollapse+1] = part
+                    log(string.format("💀 Colapso por sobrepeso: %s (ratio=%.2f)", part.Name, ratio))
+                end
+            end
+        end
+    end
+
+    -- Procesar colapsos por sobrepeso
+    for _, part in ipairs(toCollapse) do
+        if isFallable(part) then
+            -- Limpiar VFX de pre-colapso
+            stopStressSmoke(part)
+            stopTrembling(part)
+            stopPlasticHinge(part)
+
+            -- Partículas de quiebre estructural
+            spawnDustFX(
+                part.Position,
+                part.Size.Magnitude * 0.5,
+                getMat(part).dustColor,
+                CFG.DUST_PARTICLES
+            )
+
+            -- Redistribuir carga antes de caer
+            local data = loadData[part]
+            if data then
+                redistributeLoad(part, data.load, allParts)
+            end
+
+            -- Hacer caer la parte
+            fallingParts[part] = true
+            part.Anchored      = false
+            part.AssemblyLinearVelocity = Vector3.new(
+                (math.random()-0.5)*3, -2, (math.random()-0.5)*3
+            )
+
+            loadData[part] = nil
+            Debris:AddItem(part, CFG.DEBRIS_LIFETIME)
+
+            -- El colapso por peso genera un BFS inmediato
+            pendingCheck = true
+        end
+    end
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [10]  SISTEMA DE IMPACTO MULTI-MATERIAL             ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+-- Destruye o daña una parte anclada (ruin o estructura) por impacto externo
+local function applyImpactToAnchor(target, force, forceFactor)
+    forceFactor = forceFactor or 1.0
+    local effForce = force * forceFactor
+    if effForce < CFG.VEL_CASCADE then return end
+    if not target or not target.Parent then return end
+    if isGround(target) then return end
+    if fallingParts[target] and fallingParts[target] ~= "sleeping" then return end
+
+    local m       = getMat(target)
+    local thresh  = getThresholds(target)
+
+    -- Probabilidad de que el impacto rompa este bloque (basada en material)
+    -- Un bloque frágil se rompe fácil; un metal necesita fuerza masiva
+    local breakProb = math.min(
+        (effForce - CFG.VEL_CASCADE) / math.max(thresh.destroy - CFG.VEL_CASCADE, 1),
+        1.0
+    ) * CFG.CASCADE_CHANCE * (0.5 + m.brittleness * 0.5)
+
+    if math.random() < breakProb then
+        -- Ruptura directa
+        local radius = target.Size.Magnitude * 0.45
+        spawnDustFX(target.Position, radius, m.dustColor, CFG.DUST_PARTICLES)
+
+        -- Stress los welds del vecino
+        stressWeldsAt(target.Position, effForce * 0.8)
+
+        -- Si era una ruina, desintegrar; si era estructura, desanclar
+        if ruinParts[target] then
+            ruinParts[target] = nil
+            stopStressSmoke(target)
+            stopTrembling(target)
+            stopPlasticHinge(target)
+            fadeAndDestroy(target)
+            pendingCheck = true
+        else
+            stopStressSmoke(target)
+            stopTrembling(target)
+            stopPlasticHinge(target)
+
+            -- Redistribuir carga si tenía carga registrada
+            local data = loadData[target]
+            if data then redistributeLoad(target, data.load, {target}) end
+
+            fallingParts[target] = true
+            target.Anchored      = false
+            target.AssemblyLinearVelocity = Vector3.new(
+                (math.random()-0.5)*5, (math.random()-0.5)*3, (math.random()-0.5)*5
+            )
+            Debris:AddItem(target, CFG.DEBRIS_LIFETIME)
+            pendingCheck = true
+        end
+    else
+        -- Daño acumulado
+        local prev = damageParts[target] or 0
+        local add  = CFG.DAMAGE_PER_CRACK * (0.5 + m.brittleness * 0.5)
+        local next = math.min(prev + add, 1.0)
+        damageParts[target] = next
+        applyDamageVisual(target, next)
+
+        -- Stress welds del bloque dañado
+        stressWeldsAt(target.Position, effForce * 0.4)
+
+        spawnDustFX(
+            target.Position,
+            target.Size.Magnitude * 0.18 * next,
+            m.dustColor,
+            math.floor(CFG.DUST_PARTICLES * 0.35)
+        )
+
+        if next >= 1.0 then
+            -- Demasiado daño acumulado: destruir
+            spawnDustFX(target.Position, target.Size.Magnitude * 0.55, m.dustColor, CFG.DESTROY_PARTICLES)
+            if ruinParts[target] then
+                ruinParts[target] = nil
+            end
+            stopStressSmoke(target)
+            stopTrembling(target)
+            stopPlasticHinge(target)
+            fadeAndDestroy(target)
+            pendingCheck = true
+        end
+    end
+end
+
+-- Propaga el impacto a todos los bloques vecinos dentro del radio de cascada
+local function propagateCascade(originPart, force)
+    local searchRadius = originPart.Size.Magnitude * CFG.CASCADE_RADIUS_MULT
+
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("BasePart") and obj ~= originPart and obj.Parent then
+            local dist = (obj.Position - originPart.Position).Magnitude
+            if dist <= searchRadius then
+                local attenuation = (1.0 - dist / searchRadius) * CFG.CASCADE_FALLOFF
+                applyImpactToAnchor(obj, force, attenuation)
+            end
+        end
+    end
+end
+
+-- ── Callback principal de impacto ────────────────────────────────────
+local function onImpact(fallingPart, hitPart)
+    if not fallingPart or not fallingPart.Parent then return end
+    local state = fallingParts[fallingPart]
+    if state == "destroyed" or state == nil then return end
+
+    -- Debounce por parte
+    local now  = tick()
+    local last = impactDebounce[fallingPart]
+    if last and (now - last) < 0.11 then return end
+    impactDebounce[fallingPart] = now
+
+    local vel     = fallingPart.AssemblyLinearVelocity.Magnitude
+    local mass    = fallingPart.AssemblyMass
+    -- Impulso: F = m * v
+    local impulse = mass * vel
+    local m       = getMat(fallingPart)
+    local thresh  = getThresholds(fallingPart)
+
+    -- ── El impacto siempre estresa welds cercanos ────────────────────
+    stressWeldsAt(fallingPart.Position, impulse * 0.6)
+
+    -- ═══════════════════════════════════════════════════════
+    --  [A]  VELOCIDAD BAJA → Sobrevive como ruina sólida
+    -- ═══════════════════════════════════════════════════════
+    if vel < thresh.sleep then
+        if fallingParts[fallingPart] == "sleeping" then return end
+        fallingParts[fallingPart] = "sleeping"
+
+        task.delay(CFG.SLEEP_DELAY, function()
+            if not fallingPart.Parent then return end
+            if fallingPart.AssemblyLinearVelocity.Magnitude <= CFG.SLEEP_VEL_MIN then
+                fallingPart.Anchored        = true
+                ruinParts[fallingPart]      = true
+                fallingParts[fallingPart]   = nil
+                spawnDustFX(
+                    fallingPart.Position - Vector3.new(0, fallingPart.Size.Y*0.45, 0),
+                    fallingPart.Size.Magnitude * 0.07,
+                    m.dustColor, 7
+                )
+                Debris:AddItem(fallingPart, CFG.RUIN_LIFETIME)
+            else
+                -- Sigue moviéndose, resetear a "cayendo"
+                fallingParts[fallingPart] = true
+            end
+        end)
+
+    -- ═══════════════════════════════════════════════════════
+    --  [B]  VELOCIDAD MEDIA → Daño visual + posible cascada
+    -- ═══════════════════════════════════════════════════════
+    elseif vel < thresh.destroy then
+        if fallingParts[fallingPart] == "sleeping" then
+            fallingParts[fallingPart] = true
+        end
+
+        local dmgFactor   = (vel - thresh.sleep) / math.max(thresh.destroy - thresh.sleep, 1)
+        local accumulated = (damageParts[fallingPart] or 0) + dmgFactor * CFG.DAMAGE_PER_CRACK
+        damageParts[fallingPart] = math.min(accumulated, 1.0)
+        applyDamageVisual(fallingPart, accumulated)
+
+        spawnDustFX(
+            fallingPart.Position,
+            fallingPart.Size.Magnitude * 0.22 * dmgFactor,
+            m.dustColor,
+            math.floor(CFG.DUST_PARTICLES * dmgFactor * 0.7)
+        )
+
+        -- ¿Daño acumulado fatal?
+        if accumulated >= 1.0 then
+            fallingParts[fallingPart] = "destroyed"
+            spawnDustFX(fallingPart.Position, fallingPart.Size.Magnitude*0.55, m.dustColor, CFG.DESTROY_PARTICLES)
+            fadeAndDestroy(fallingPart)
+            if hitPart then propagateCascade(fallingPart, vel) end
+            return
+        end
+
+        -- Cascada sobre bloque golpeado
+        if vel >= CFG.VEL_CASCADE and hitPart and hitPart.Anchored then
+            applyImpactToAnchor(hitPart, vel, 1.0)
+            propagateCascade(fallingPart, vel * CFG.CASCADE_FALLOFF)
+        end
+
+        -- Anclar como ruina dañada
+        fallingParts[fallingPart] = "sleeping"
+        task.delay(CFG.SLEEP_DELAY * 0.65, function()
+            if not fallingPart.Parent then return end
+            if fallingPart.AssemblyLinearVelocity.Magnitude <= CFG.SLEEP_VEL_MIN then
+                fallingPart.Anchored        = true
+                ruinParts[fallingPart]      = true
+                fallingParts[fallingPart]   = nil
+                Debris:AddItem(fallingPart, CFG.RUIN_LIFETIME)
+            else
+                fallingParts[fallingPart] = true
+            end
+        end)
+
+    -- ═══════════════════════════════════════════════════════
+    --  [C]  ALTA VELOCIDAD → Destrucción + cascada máxima
+    -- ═══════════════════════════════════════════════════════
+    else
+        fallingParts[fallingPart] = "destroyed"
+
+        -- Polvo masivo proporcional al tamaño
+        local radius = fallingPart.Size.Magnitude * 0.65
+        spawnDustFX(
+            fallingPart.Position, radius, m.dustColor,
+            CFG.DESTROY_PARTICLES + math.floor(radius * 9)
+        )
+
+        -- Estrés masivo de welds en el punto de impacto
+        stressWeldsAt(fallingPart.Position, impulse * 1.5)
+
+        fadeAndDestroy(fallingPart)
+
+        -- Cascada poderosa
+        if hitPart and hitPart.Anchored then
+            applyImpactToAnchor(hitPart, vel, 1.0)
+        end
+        propagateCascade(fallingPart, vel)
+        pendingCheck = true
+    end
+end
+
+-- Adjunta listener de impacto a una parte que empieza a caer
+local function attachImpactListener(part)
+    local conn
+    conn = part.Touched:Connect(function(hit)
+        local st = fallingParts[part]
+        if st == nil or st == "destroyed" then
+            conn:Disconnect()
+            return
+        end
+        onImpact(part, hit)
+    end)
+
+    part.AncestryChanged:Connect(function(_, parent)
+        if parent == nil then
+            cleanupPart(part)
+            conn:Disconnect()
+        end
+    end)
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [11]  BFS DE INTEGRIDAD ESTRUCTURAL                 ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+local function findSupported(parts, partSet)
+    local supported = {}
+    local queue     = {}
+    local head      = 1
+
+    -- Semillas: suelo + ruinas ancladas (suelo secundario)
+    for _, p in ipairs(parts) do
+        if isGround(p) then
+            supported[p]    = true
+            queue[#queue+1] = p
+        end
+    end
+    for p, _ in pairs(ruinParts) do
+        if p.Parent and not supported[p] then
+            supported[p]    = true
+            queue[#queue+1] = p
+        end
+    end
+
+    -- BFS bidireccional: contacto físico + welds
+    while head <= #queue do
+        local cur = queue[head]; head += 1
+
+        -- Vecinos por contacto AABB
+        for _, other in ipairs(parts) do
+            if not supported[other] and areTouching(cur, other) then
+                supported[other]  = true
+                queue[#queue+1]   = other
+            end
+        end
+
+        -- Vecinos por Weld (si el weld aún existe)
+        for _, welded in ipairs(getWeldedNeighbors(cur, partSet)) do
+            if not supported[welded] then
+                supported[welded] = true
+                queue[#queue+1]   = welded
+            end
+        end
+    end
+
+    return supported
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [12]  COLLAPSE ENGINE                               ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+-- Hace caer una sola parte con física
+local function makePartFall(part, initVelocity)
+    if not part or not part.Parent or not isFallable(part) then return end
+
+    -- Limpiar VFX de pre-colapso
+    stopStressSmoke(part)
+    stopTrembling(part)
+    stopPlasticHinge(part)
+    loadData[part] = nil
+
+    fallingParts[part] = true
+    part.Anchored      = false
+
+    if initVelocity then
+        part.AssemblyLinearVelocity  = initVelocity
+    end
+    part.AssemblyAngularVelocity = Vector3.new(
+        (math.random()-0.5)*7,
+        (math.random()-0.5)*7,
+        (math.random()-0.5)*7
+    )
+
+    attachImpactListener(part)
+    Debris:AddItem(part, CFG.DEBRIS_LIFETIME + getMat(part).debrisTime)
+end
+
+-- Colapsa un grupo de partes sin soporte
+-- Incluye stagger dramático (las de arriba caen primero) + impulso centrífugo
+local function collapseGroup(group)
+    if #group == 0 then return end
+    log(string.format("🏚  Colapsando %d bloques sin soporte...", #group))
+
+    -- Calcular centroide del grupo
+    local centroid = Vector3.zero
+    for _, p in ipairs(group) do centroid += p.Position end
+    centroid /= #group
+
+    -- Ordenar: los más altos primero (efecto de edificio cayendo hacia abajo)
+    table.sort(group, function(a, b) return a.Position.Y > b.Position.Y end)
+
+    for i, part in ipairs(group) do
+        local stagger = math.random() * CFG.STAGGER_MAX * (i / #group) * 2.2
+
+        task.delay(stagger, function()
+            if not part.Parent or not isFallable(part) then return end
+
+            -- Componente de impulso hacia afuera del centroide
+            local away = (part.Position - centroid)
+            local awayFlat = Vector3.new(away.X, 0, away.Z)
+            local outward  = Vector3.zero
+            if awayFlat.Magnitude > 0.5 then
+                outward = awayFlat.Unit * (CFG.COLLAPSE_CHAOS_H * 0.45)
+            end
+
+            -- Impulso caótico aleatorio
+            local chaos = Vector3.new(
+                (math.random()-0.5) * 2 * CFG.COLLAPSE_CHAOS_H,
+                CFG.COLLAPSE_CHAOS_V + math.random() * 1.5,
+                (math.random()-0.5) * 2 * CFG.COLLAPSE_CHAOS_H
+            )
+
+            makePartFall(part, chaos + outward)
+        end)
+    end
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [13]  REVISIÓN PRINCIPAL BFS                        ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+local function checkIntegrity()
+    local parts, partSet = collectAll()
+    if #parts == 0 then return end
+
+    local supported  = findSupported(parts, partSet)
+    local toCollapse = {}
+
+    for _, p in ipairs(parts) do
+        if not supported[p] and isFallable(p) then
+            toCollapse[#toCollapse+1] = p
+        end
+    end
+
+    if #toCollapse > 0 then
+        collapseGroup(toCollapse)
+    end
+
+    return parts  -- retornar para reusar en updateStructuralLoads
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [14]  BUCLE PRINCIPAL (HEARTBEAT)                   ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+local function mainLoop()
+    RunService.Heartbeat:Connect(function()
+        local now = tick()
+
+        -- ── Revisión BFS de integridad ──────────────────────────────
+        if pendingCheck or (now - lastBFSTime >= CFG.BFS_INTERVAL) then
+            lastBFSTime  = now
+            pendingCheck = false
+            task.spawn(function()
+                local parts = checkIntegrity()
+
+                -- ── Revisión de carga estructural ─────────────────────
+                if (now - lastLoadTime >= CFG.LOAD_INTERVAL) and parts then
+                    lastLoadTime = now
+                    updateStructuralLoads(parts)
+                end
+
+                -- ── Regeneración de fatiga de welds ────────────────────
+                if CFG.WELD_FATIGUE_REGEN > 0 then
+                    for weld, data in pairs(weldData) do
+                        if weld.Parent then
+                            data.fatigue = math.max(0, data.fatigue - CFG.WELD_FATIGUE_REGEN * CFG.BFS_INTERVAL)
+                        end
+                    end
+                end
+            end)
+        end
+    end)
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [15]  EVENTOS DE MUNDO                              ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+local function hookWorldEvents()
+    -- Triggear BFS al borrar una parte (BTools, scripts, etc.)
+    Workspace.DescendantRemoving:Connect(function(obj)
+        if obj:IsA("BasePart") and isFallable(obj) then
+            pendingCheck = true
+        end
+        -- Limpiar weld data si se elimina un weld
+        if obj:IsA("WeldConstraint") or obj:IsA("Weld") or obj:IsA("ManualWeld") then
+            if weldData[obj] then
+                weldData[obj] = nil
+                pendingCheck  = true
+            end
+        end
+    end)
+
+    -- Registrar welds nuevos y re-revisar al agregar partes
+    Workspace.DescendantAdded:Connect(function(obj)
+        if obj:IsA("WeldConstraint") or obj:IsA("Weld") or obj:IsA("ManualWeld") then
+            task.defer(function() initWeld(obj) end)
+        end
+        if obj:IsA("BasePart") then
+            task.delay(0.08, function() pendingCheck = true end)
+        end
+    end)
+end
+
+-- ╔═══════════════════════════════════════════════════════════════════╗
+-- ║              [16]  INICIALIZACIÓN                                ║
+-- ╚═══════════════════════════════════════════════════════════════════╝
+
+local function init()
+    print("╔════════════════════════════════════════════════════╗")
+    print("║   🔩  VOXEL CHAOS PHYSICS  v3.0                    ║")
+    print("║       Structural Collapse & Fatigue Edition        ║")
+    print("╠════════════════════════════════════════════════════╣")
+    print("║  UMBRALES (default):                               ║")
+    print("║  VEL_SLEEP   < " .. CFG.VEL_SLEEP_DEFAULT  .. "  → Ruina sólida         ║")
+    print("║  VEL_CRACK   < " .. CFG.VEL_CRACK_DEFAULT  .. "  → Daño visual           ║")
+    print("║  VEL_DESTROY ≥ " .. CFG.VEL_DESTROY_DEFAULT.. "  → Destrucción total     ║")
+    print("║  VEL_CASCADE ≥ " .. CFG.VEL_CASCADE        .. "  → Cascada a vecinos     ║")
+    print("╠════════════════════════════════════════════════════╣")
+    print("║  CARGA ESTRUCTURAL:                                ║")
+    print("║  WARN     ≥ " .. (CFG.LOAD_WARN*100)   .."% → Humo amarillo         ║")
+    print("║  CRITICAL ≥ " .. (CFG.LOAD_CRITICAL*100).."% → Temblor + humo negro ║")
+    print("║  FAIL     ≥ " .. (CFG.LOAD_FAIL*100)   .."% → Colapso por peso      ║")
+    print("╠════════════════════════════════════════════════════╣")
+    print("║  MATERIALES CON WELDS DÉBILES:                     ║")
+    print("║    Glass x0.05  • Sand x0.07  • Ice x0.10         ║")
+    print("║  MATERIALES CON WELDS FUERTES:                     ║")
+    print("║    Metal x3.4   • DiamondPlate x4.2               ║")
+    print("╚════════════════════════════════════════════════════╝")
+
+    hookWorldEvents()
+
+    -- Esperar a que el mundo cargue completamente
+    task.delay(2.8, function()
+        log("⚙  Escaneando welds del mundo...")
+        scanAndInitAllWelds()
+        log("✅ Primera revisión de integridad...")
+        checkIntegrity()
+        log("🔄 Bucle principal activo. ¡Que caigan edificios!")
+    end)
+
+    mainLoop()
+end
+
+-- ════════════════════════════════════════════════════════════════════
+--   PUNTO DE ENTRADA
+-- ════════════════════════════════════════════════════════════════════
+init()
+
+--[[
+════════════════════════════════════════════════════════════════════
+  📖  MANUAL DE USUARIO COMPLETO
+════════════════════════════════════════════════════════════════════
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  SETUP BÁSICO                                               │
+  └─────────────────────────────────────────────────────────────┘
+  1. Borra el script anterior de VoxelPhysics o VoxelChaos.
+  2. Coloca este script en ServerScriptService (type: Script).
+  3. Marca tus bloques de suelo con Attribute "suelo" = true,
+     o usa la Baseplate como suelo automático.
+  4. ¡Corre el juego, abre BTools, y empieza a borrar partes!
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  SOLDADURAS (WELDS)                                         │
+  └─────────────────────────────────────────────────────────────┘
+  • Agrega WeldConstraints entre partes de tu modelo para que
+    el sistema las gestione como una estructura soldada.
+  • Cuando un bloque cae y golpea estructuras con welds, el
+    sistema calcula cuánto estrés recibe cada joint basándose
+    en: fuerza del impacto, distancia al punto de impacto,
+    y material de las partes soldadas.
+  • Los welds de vidrio (x0.05) se rompen con un soplo de viento.
+  • Los welds de DiamondPlate (x4.2) necesitan un camión.
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  FATIGA MECÁNICA                                            │
+  └─────────────────────────────────────────────────────────────┘
+  • Los welds acumulan "fatiga" aunque no se rompan al instante.
+  • Un edificio que recibe impactos repetidos eventualmente
+    verá sus soldaduras fallar aunque cada impacto individual
+    fuera inofensivo.
+  • Configura WELD_FATIGUE_REGEN = 0.5 si quieres que los
+    joints "se recuperen" con el tiempo (0 = sin recuperación).
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  CARGA ESTRUCTURAL Y HUMO                                   │
+  └─────────────────────────────────────────────────────────────┘
+  • Los pilares y paredes ancladas calculan automáticamente
+    cuánta masa soportan encima.
+  • Al superar 60% de capacidad → humo amarillo visible.
+  • Al superar 78% → humo gris denso + crack visual.
+  • Al superar 92% → humo negro + TEMBLOR del bloque.
+  • Al superar 100% → COLAPSO AUTOMÁTICO por sobrepeso.
+  • Esto significa que una pared débil bajo un edificio pesado
+    colapsará sin que nadie la toque.
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  MATERIALES — GUÍA DE COMPORTAMIENTO                        │
+  └─────────────────────────────────────────────────────────────┘
+  Glass        → Se rompe con 4 s/u. Welds = papel mojado.
+  Ice          → Similar al vidrio, muy frágil.
+  Wood/Planks  → Resistencia media. Buena para construcciones.
+  Brick        → Resistente pero sus welds son moderados.
+  Concrete     → Sólido, welds fuertes. La base de todo edificio.
+  Rock/Marble  → Muy resistente. Necesita impactos fuertes.
+  Metal        → Muy dúctil (se dobla antes de romperse).
+                 Sus welds son 3.4x más fuertes que lo normal.
+                 Genera chispas amarillas al romper joints.
+  DiamondPlate → El más resistente. Solo cae ante impactos masivos.
+                 Welds = 4.2x resistencia base.
+
+  ┌─────────────────────────────────────────────────────────────┐
+  │  AJUSTES RÁPIDOS DE CAOS                                    │
+  └─────────────────────────────────────────────────────────────┘
+  Edificios más frágiles:
+    BASE_WELD_STR   = 60
+    VEL_DESTROY_DEFAULT = 25
+    LOAD_FAIL       = 0.85
+
+  Edificios imposiblemente resistentes:
+    BASE_WELD_STR   = 800
+    VEL_DESTROY_DEFAULT = 120
+
+  Cascada extrema (todo se rompe con todo):
+    CASCADE_CHANCE  = 0.98
+    CASCADE_FALLOFF = 0.20
+    VEL_CASCADE     = 8
+
+  Sin ruinas (todo desaparece):
+    VEL_SLEEP_DEFAULT = 0
+    VEL_CRACK_DEFAULT = 0
+
+  Modo ultra-ruinas (casi nada se destruye):
+    VEL_SLEEP_DEFAULT = 50
+    VEL_DESTROY_DEFAULT = 200
+
+════════════════════════════════════════════════════════════════════
+]]
